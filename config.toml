@@ -1,0 +1,29 @@
+# pcs configuration — installed to ~/.config/pcs/config.toml
+# "{hostname}" is replaced by this machine's short hostname.
+
+# rclone remote created with:  rclone config create pcloud pcloud hostname=eapi.pcloud.com
+remote = "pcloud:"
+
+# --- Backup (one-way: local -> pCloud) --------------------------------------
+source = "~"
+backup_dir = "Rsync/{hostname}/current"
+# Files deleted or overwritten locally are moved here, one folder per run
+# (named like 2026-12-03_140002) and deleted after keep_versions_days.
+versions_dir = "Rsync/{hostname}/old-versions"
+keep_versions_days = 90
+filters = "~/.config/pcs/filters.txt"
+transfers = 4
+# Anything else for `rclone sync`, e.g. ["--bwlimit", "08:00,2M 20:00,off"]
+extra_sync_flags = []
+# Wait (up to online_wait_seconds) until this host is reachable before a run;
+# set to "" to disable.
+online_check_host = "eapi.pcloud.com"
+online_wait_seconds = 300
+# Desktop notification when a run fails
+notify = true
+
+# --- Network drive ----------------------------------------------------------
+mountpoint = "~/pCloud"
+mount_remote_path = ""          # "" = whole pCloud drive
+mount_cache_max_size = "10G"
+extra_mount_flags = []

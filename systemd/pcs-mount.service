@@ -1,0 +1,13 @@
+[Unit]
+Description=pCloud network drive (rclone mount)
+Documentation=file://%h/.local/share/pcs/README.md
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/pcs mount-run
+# rclone unmounts on SIGTERM; `pcs mount-run` clears a stale mount left by a crash.
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=pCloud backup (rclone sync, see `pcs status`)
+Documentation=file://%h/.local/share/pcs/README.md
+
+[Service]
+Type=oneshot
+# Skipped while `pcs pause` is active. The flag lives in /run/user/… (tmpfs),
+# so a reboot always clears it.
+ExecCondition=/usr/bin/test ! -e %t/pcs/paused
+ExecStart=%h/.local/bin/pcs run
+# Stay out of the way of interactive work
+Nice=10
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+TimeoutStopSec=30

@@ -1,0 +1,61 @@
+# pcs backup filter rules (rclone filter syntax) — installed to ~/.config/pcs/filters.txt
+# First matching rule wins.  "- " = exclude, "+ " = include.
+# A leading "/" anchors at the backup source (~); without it a pattern matches
+# at any depth.  Check the result with:  pcs files   /   pcs files --size
+# Syntax reference: https://rclone.org/filtering/
+
+# ---- Blacklist ---------------------------------------------------------------
+# Never back up the cloud itself
+- /pCloud/**
+- /pCloudDrive/**
+
+# Python
+- __pycache__/**
+- *.py[co]
+- .venv/**
+- venv/**
+- .tox/**
+- .nox/**
+- .pytest_cache/**
+- .mypy_cache/**
+- .ruff_cache/**
+- .ipynb_checkpoints/**
+# JavaScript / web
+- node_modules/**
+- .next/**
+- .nuxt/**
+- .svelte-kit/**
+- .parcel-cache/**
+- .turbo/**
+# Compiled languages / generic build output
+- target/**
+- build/**
+- dist/**
+- cmake-build-*/**
+- .gradle/**
+- .zig-cache/**
+- zig-out/**
+- dist-newstyle/**
+- .stack-work/**
+- _build/**
+- .lake/**
+- .cache/**
+# LaTeX intermediates
+- *.aux
+- *.fdb_latexmk
+- *.fls
+- *.synctex.gz
+# Editor / office temp files
+- *.swp
+- *~
+- .~lock.*#
+
+# ---- Whitelist ---------------------------------------------------------------
+# Hidden entries directly in ~ (.config, .local, .cache, …) are not backed up.
+# (Hidden entries deeper down, like a project's .git, are.)
+- /.*
+- /.*/**
+# Loose files directly in ~ are not backed up either — only folders.
+- /*
+# Everything else: all non-hidden folders of ~
++ **

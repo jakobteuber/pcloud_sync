@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""pcs — small pCloud backup + network drive controller built on rclone and systemd.
+
+    pcs [status]          show what the backup / mount is doing
+    pcs watch             live status, refreshed every second (Ctrl-C to leave)
+    pcs sync [--checksum] start a backup run now (and watch it)
+    pcs pending           list what the next run would upload / remove
+    pcs pause [--backup-only] [--force]
+                          stop backup (and the mount) until `pcs resume` or reboot
+    pcs resume            undo pause and immediately sync everything changed meanwhile
+    pcs files [--size]    list the local files selected by the filter rules
+    pcs prune [--dry-run] delete version folders older than keep_versions_days
+    pcs log               show the journal of the backup and mount services
+
+Internal (used by the systemd units): pcs run, pcs mount-run
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+# ----------------------------------------------------------------------------- paths
+
+HOME = Path.home()
+CONFIG_PATH = Path(os.environ.get("PCS_CONFIG", HOME / ".config/pcs/config.toml"))
+# Runtime dir lives on tmpfs and is wiped on reboot -> a pause can never survive a reboot.
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "pcs"
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "pcs"
+
+PAUSED = RUNTIME / "paused"            # JSON: {"since":..., "mount_stopped": bool}
+RUN_INFO = RUNTIME / "run.json"        # JSON: {"pid":..., "started":..., "checksum": bool}
+RUN_LOG = RUNTIME / "log.jsonl"        # rclone's JSON log, minus the periodic stats lines
+RUN_STATS = RUNTIME / "stats.json"     # latest rclone stats block (overwritten)
+RUN_PLAN = RUNTIME / "combined.txt"    # rclone --combined report: what this run will do
+CHECKSUM_NEXT = RUNTIME / "checksum-next"
+LAST_RUN = STATE / "last-run.json"
+
+BACKUP_UNIT = "pcs-backup.service"
+TIMER_UNIT = "pcs-backup.timer"
+MOUNT_UNIT = "pcs-mount.service"
+
+VERSION_FMT = "%Y-%m-%d_%H%M%S"
+
+DEFAULTS = {
+    "rclone": "rclone",
+    "remote": "pcloud:",
+    "source": "~",
+    "backup_dir": "Rsync/{hostname}/current",
+    "versions_dir": "Rsync/{hostname}/old-versions",
+    "keep_versions_days": 90,
+    "filters": "~/.config/pcs/filters.txt",
+    "transfers": 4,
+    "extra_sync_flags": [],
+    "online_check_host": "eapi.pcloud.com",
+    "online_wait_seconds": 300,
+    "notify": True,
+    "mountpoint": "~/pCloud",
+    "mount_remote_path": "",
+    "mount_cache_max_size": "10G",
+    "extra_mount_flags": [],
+}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, "rb") as f:
+            cfg.update(tomllib.load(f))
+    host = socket.gethostname().split(".")[0]
+    for key in ("backup_dir", "versions_dir"):
+        cfg[key] = cfg[key].format(hostname=host)
+    for key in ("source", "filters", "mountpoint"):
+        cfg[key] = str(Path(cfg[key]).expanduser())
+    return cfg
+
+
+def remote_path(cfg, sub):
+    r = cfg["remote"]
+    if not sub:
+        return r
+    return r + sub if r.endswith((":", "/")) else f"{r}/{sub}"
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def human(n):
+    n = float(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def human_duration(sec):
+    sec = int(sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(path)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def systemctl(*args, check=False, quiet=False):
+    return subprocess.run(
+        ["systemctl", "--user", *args],
+        check=check, text=True,
+        stdout=subprocess.PIPE if quiet else None,
+        stderr=subprocess.PIPE if quiet else None,
+    )
+
+
+def unit_exists(unit):
+    r = systemctl("cat", unit, quiet=True)
+    return r.returncode == 0
+
+
+def unit_active(unit):
+    return systemctl("is-active", unit, quiet=True).stdout.strip()
+
+
+def notify(cfg, summary, body="", urgency="normal"):
+    if cfg.get("notify") and shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "pcs", "-u", urgency, summary, body],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def parse_plan(path):
+    """Parse rclone's --combined report into (to_upload, to_remove) path lists.
+
+    '+' = only on source (new), '*' = differs (changed), '-' = only on destination
+    (will be moved into the versions folder), '=' = identical, '!' = error.
+    """
+    upload, remove = [], []
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return upload, remove
+    for line in lines:
+        if len(line) < 3:
+            continue
+        tag, name = line[0], line[2:]
+        if tag in "+*":
+            upload.append(name)
+        elif tag == "-":
+            remove.append(name)
+    return upload, remove
+
+
+def local_size(cfg, rel):
+    try:
+        return os.lstat(os.path.join(cfg["source"], rel)).st_size
+    except OSError:
+        return 0
+
+
+def sync_cmd(cfg, *, dry_run=False, checksum=False, combined=None, version_stamp=None):
+    cmd = [
+        cfg["rclone"], "sync", cfg["source"], remote_path(cfg, cfg["backup_dir"]),
+        "--filter-from", cfg["filters"],
+        "--check-first",          # list everything first -> exact totals and file list
+        "--fast-list",
+        "--links",                # keep symlinks as .rclonelink files instead of following
+        "--one-file-system",      # never descend into the mount or other filesystems
+        "--transfers", str(cfg["transfers"]),
+        "--use-json-log", "-v",
+    ]
+    if version_stamp:
+        cmd += ["--backup-dir", remote_path(cfg, f"{cfg['versions_dir']}/{version_stamp}")]
+    if combined:
+        cmd += ["--combined", str(combined)]
+    if checksum:
+        cmd.append("--checksum")
+    if dry_run:
+        cmd.append("--dry-run")
+    cmd += list(cfg["extra_sync_flags"])
+    return cmd
+
+
+# ----------------------------------------------------------------------------- run (service)
+
+def wait_online(cfg):
+    host = cfg.get("online_check_host")
+    if not host:
+        return True
+    deadline = time.monotonic() + cfg["online_wait_seconds"]
+    warned = False
+    while True:
+        try:
+            socket.create_connection((host, 443), timeout=10).close()
+            return True
+        except OSError:
+            if time.monotonic() > deadline:
+                return False
+            if not warned:
+                print(f"{host} not reachable, waiting up to {cfg['online_wait_seconds']}s …", flush=True)
+                warned = True
+            time.sleep(15)
+
+
+def cmd_run(cfg, args):
+    if PAUSED.exists():
+        print("pcs is paused, not running.")
+        return 0
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(RUNTIME / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another backup run is already in progress.")
+        return 0
+
+    checksum = args.checksum or CHECKSUM_NEXT.exists()
+    started = dt.datetime.now()
+    result = {"started": started.isoformat(timespec="seconds"), "checksum": checksum}
+    for p in (RUN_LOG, RUN_STATS, RUN_PLAN):
+        p.unlink(missing_ok=True)
+    write_json(RUN_INFO, {"pid": os.getpid(), "started": result["started"], "checksum": checksum})
+
+    if not wait_online(cfg):
+        result.update(status="offline", finished=dt.datetime.now().isoformat(timespec="seconds"))
+        write_json(LAST_RUN, result)
+        RUN_INFO.unlink(missing_ok=True)
+        print("Offline, skipping this run.")
+        return 0
+
+    stamp = started.strftime(VERSION_FMT)
+    cmd = sync_cmd(cfg, checksum=checksum, combined=RUN_PLAN, version_stamp=stamp)
+    cmd += ["--stats", "1s", "--stats-log-level", "NOTICE"]
+    print("$ " + shlex.join(cmd), flush=True)
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True, bufsize=1)
+    write_json(RUN_INFO, {"pid": os.getpid(), "rclone_pid": proc.pid,
+                          "started": result["started"], "checksum": checksum})
+
+    interrupted = False
+
+    def on_term(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+        if proc.poll() is None:
+            proc.terminate()
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    errors, last_stats = [], {}
+    with open(RUN_LOG, "w") as log:
+        for line in proc.stderr:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                print(line.rstrip(), flush=True)
+                continue
+            if "stats" in entry:
+                last_stats = entry["stats"]
+                write_json(RUN_STATS, last_stats)
+                continue
+            log.write(line)
+            log.flush()
+            level, msg, obj = entry.get("level"), entry.get("msg", ""), entry.get("object")
+            if msg.startswith("Attempt") and "succeeded" in msg:
+                print(msg, flush=True)  # rclone logs a successful retry at error level
+            elif level in ("error", "critical", "warning"):
+                errors.append(f"{obj}: {msg}" if obj else msg)
+                print(f"{level.upper()}: {errors[-1]}", flush=True)
+            elif msg.startswith(("Copied", "Moved into backup dir", "Deleted")):
+                print(f"{msg}: {obj}", flush=True)
+    code = proc.wait()
+
+    status = "interrupted" if interrupted else ("ok" if code == 0 else "error")
+    result.update(
+        status=status, exit_code=code,
+        finished=dt.datetime.now().isoformat(timespec="seconds"),
+        transfers=last_stats.get("transfers", 0),
+        bytes=last_stats.get("bytes", 0),
+        deletes=last_stats.get("deletes", 0),
+        errors=errors[:10],
+    )
+    write_json(LAST_RUN, result)
+    RUN_INFO.unlink(missing_ok=True)
+    if status == "ok" and checksum:
+        CHECKSUM_NEXT.unlink(missing_ok=True)
+
+    print(f"Backup {status}: {result['transfers']} files, {human(result['bytes'])} uploaded, "
+          f"{result['deletes']} removed (into versions)", flush=True)
+
+    if status == "error":
+        notify(cfg, "pCloud backup failed", errors[0] if errors else f"rclone exit code {code}",
+               urgency="critical")
+        return 1
+    if status == "ok":
+        prune(cfg, dry_run=False, quiet=True)
+    return 0
+
+
+# ----------------------------------------------------------------------------- prune
+
+def prune(cfg, dry_run, quiet=False):
+    base = remote_path(cfg, cfg["versions_dir"])
+    r = subprocess.run([cfg["rclone"], "lsf", "--dirs-only", base],
+                       text=True, capture_output=True)
+    if r.returncode != 0:
+        if "directory not found" in r.stderr:
+            if not quiet:
+                print("No version folders yet.")
+            return 0
+        print(f"Could not list {base}:\n{r.stderr.strip()}", file=sys.stderr)
+        return 1
+    cutoff = dt.datetime.now() - dt.timedelta(days=cfg["keep_versions_days"])
+    old = []
+    for name in r.stdout.split():
+        name = name.rstrip("/")
+        try:
+            when = dt.datetime.strptime(name, VERSION_FMT)
+        except ValueError:
+            continue  # not ours, leave it alone
+        if when < cutoff:
+            old.append(name)
+    if not old and not quiet:
+        print(f"Nothing older than {cfg['keep_versions_days']} days.")
+    for name in old:
+        target = f"{base}/{name}"
+        print(("would delete " if dry_run else "deleting ") + target, flush=True)
+        if not dry_run:
+            subprocess.run([cfg["rclone"], "purge", target])
+    return 0
+
+
+def cmd_prune(cfg, args):
+    return prune(cfg, dry_run=args.dry_run)
+
+
+# ----------------------------------------------------------------------------- status
+
+def current_run():
+    info = read_json(RUN_INFO)
+    if info and pid_alive(info.get("pid")):
+        return info
+    return None
+
+
+def done_and_removed():
+    done, removed, checks_done = set(), set(), False
+    try:
+        with open(RUN_LOG) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                msg, obj = e.get("msg", ""), e.get("object")
+                if msg.startswith("Copied"):
+                    done.add(obj)
+                elif msg.startswith(("Moved into backup dir", "Deleted")):
+                    removed.add(obj)
+                elif msg.startswith("Checks finished"):
+                    checks_done = True
+    except OSError:
+        pass
+    return done, removed, checks_done
+
+
+def fmt_time(iso):
+    try:
+        t = dt.datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return "?"
+    fmt = "%H:%M" if t.date() == dt.date.today() else "%a %d.%m. %H:%M"
+    return t.strftime(fmt)
+
+
+def next_run_text():
+    r = systemctl("show", TIMER_UNIT, "-p", "NextElapseUSecRealtime", "-p", "ActiveState", quiet=True)
+    props = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+    if props.get("ActiveState") != "active":
+        return "timer not active"
+    nxt = props.get("NextElapseUSecRealtime", "").strip()
+    return f"next run {nxt}" if nxt else "next run: on schedule"
+
+
+def status_lines(cfg, max_paths=12):
+    out = []
+    paused = read_json(PAUSED)
+    run = current_run()
+
+    if paused:
+        what = "backup + mount" if paused.get("mount_stopped") else "backup"
+        out.append(f"PAUSED ({what}) since {fmt_time(paused.get('since'))} "
+                   "— `pcs resume` to continue (a reboot also resumes)")
+        if run:
+            out.append("  (a run is still shutting down)")
+
+    if run:
+        stats = read_json(RUN_STATS, {})
+        done, removed, checks_done = done_and_removed()
+        upload, remove = parse_plan(RUN_PLAN)
+        started = fmt_time(run.get("started"))
+        extra = " [checksum mode]" if run.get("checksum") else ""
+        if not RUN_LOG.exists():
+            out.append(f"Backup: starting (waiting for network?) since {started}{extra}")
+        elif not checks_done:
+            out.append(f"Backup: checking for changes since {started}{extra} "
+                       f"(listed {stats.get('listed', 0)} objects, "
+                       f"{len(upload)} to upload so far)")
+        else:
+            total_b, done_b = stats.get("totalBytes", 0), stats.get("bytes", 0)
+            if not total_b:  # no stats block yet -> estimate from the plan
+                total_b = sum(local_size(cfg, u) for u in upload)
+                done_b = sum(local_size(cfg, u) for u in done)
+            remaining_files = len([u for u in upload if u not in done])
+            speed = stats.get("speed") or 0
+            eta = stats.get("eta")
+            if eta is None and speed > 0:
+                eta = (total_b - done_b) / speed
+            eta_txt = f"ca. {human_duration(eta)} left" if eta is not None else "ETA unknown"
+            pct = f"{100 * done_b / total_b:.0f}%" if total_b else "-"
+            out.append(f"Backup: running since {started}{extra} — "
+                       f"{remaining_files} of {len(upload)} files to upload, "
+                       f"{human(total_b - done_b)} left of {human(total_b)} ({pct})")
+            out.append(f"        {human(speed)}/s, {eta_txt}")
+            if stats.get("errors"):
+                out.append(f"        {stats['errors']} error(s) so far — see `pcs log`")
+
+        transferring = stats.get("transferring") or []
+        active = {t["name"] for t in transferring}
+        for t in transferring:
+            out.append(f"  ↑ {t['name']}  {t.get('percentage', 0)}% of {human(t.get('size'))}")
+        queued = [u for u in upload if u not in done and u not in active]
+        room = max(0, max_paths - len(transferring))
+        for u in queued[:room]:
+            out.append(f"  · {u}  ({human(local_size(cfg, u))})")
+        if len(queued) > room:
+            out.append(f"  … and {len(queued) - room} more queued")
+        pending_rm = [r for r in remove if r not in removed]
+        if pending_rm:
+            out.append(f"  ✗ {len(pending_rm)} file(s) deleted locally → will move to versions")
+    elif not paused:
+        last = read_json(LAST_RUN)
+        if last:
+            st = last.get("status")
+            line = f"Backup: idle — last run {fmt_time(last.get('finished'))}: {st}"
+            if st in ("ok", "error", "interrupted"):
+                line += (f", {last.get('transfers', 0)} files / {human(last.get('bytes'))} uploaded"
+                         f", {last.get('deletes', 0)} removed")
+            out.append(line)
+            for err in last.get("errors", [])[:3]:
+                out.append(f"  ! {err}")
+        else:
+            out.append("Backup: idle — no run yet")
+        out.append(f"        {next_run_text()}")
+
+    mp = cfg["mountpoint"]
+    if os.path.ismount(mp):
+        out.append(f"Mount:  {mp} mounted")
+    else:
+        state = unit_active(MOUNT_UNIT)
+        out.append(f"Mount:  {mp} not mounted ({MOUNT_UNIT}: {state})")
+    return out
+
+
+def cmd_status(cfg, args):
+    print("\n".join(status_lines(cfg)))
+    return 0
+
+
+def cmd_watch(cfg, args):
+    try:
+        while True:
+            rows = shutil.get_terminal_size().lines
+            lines = status_lines(cfg, max_paths=max(3, rows - 8))
+            sys.stdout.write("\033[H\033[2J" + f"pcs — {dt.datetime.now():%H:%M:%S}  (Ctrl-C to quit)\n\n"
+                             + "\n".join(lines) + "\n")
+            sys.stdout.flush()
+            if args.exit_when_idle and not current_run() and not RUN_INFO.exists():
+                return 0
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print()
+        return 0
+
+
+# ----------------------------------------------------------------------------- sync / pending / files
+
+def cmd_sync(cfg, args):
+    if PAUSED.exists():
+        print("pcs is paused — run `pcs resume` (which also starts a sync).", file=sys.stderr)
+        return 1
+    if args.checksum:
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        CHECKSUM_NEXT.touch()
+    if current_run():
+        print("A backup run is already in progress.")
+    else:
+        if systemctl("start", "--no-block", BACKUP_UNIT).returncode != 0:
+            print(f"Could not start {BACKUP_UNIT} — is pcs installed (./install.sh)?",
+                  file=sys.stderr)
+            return 1
+        for _ in range(50):  # give the service a moment to write run.json
+            if current_run():
+                break
+            time.sleep(0.1)
+    if args.no_watch:
+        return 0
+    args.interval, args.exit_when_idle = 1.0, True
+    return cmd_watch(cfg, args)
+
+
+def cmd_pending(cfg, args):
+    with tempfile.TemporaryDirectory() as tmp:
+        plan = Path(tmp) / "combined.txt"
+        cmd = sync_cmd(cfg, dry_run=True, combined=plan, checksum=args.checksum)
+        print("Comparing local files with the backup …", file=sys.stderr, flush=True)
+        r = subprocess.run(cmd, text=True, capture_output=True)
+        for line in r.stderr.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("level") in ("error", "critical"):
+                print(f"ERROR: {e.get('object') or ''} {e.get('msg')}", file=sys.stderr)
+        upload, remove = parse_plan(plan)
+    sizes = {u: local_size(cfg, u) for u in upload}
+    print(f"{len(upload)} files to upload, {human(sum(sizes.values()))}")
+    for u in upload:
+        print(f"  ↑ {u}  ({human(sizes[u])})")
+    if remove:
+        print(f"{len(remove)} files deleted locally → will move to versions")
+        for r_ in remove:
+            print(f"  ✗ {r_}")
+    return r.returncode
+
+
+def cmd_files(cfg, args):
+    if args.size:
+        cmd = [cfg["rclone"], "size", cfg["source"], "--filter-from", cfg["filters"],
+               "--links", "--one-file-system"]
+    else:
+        cmd = [cfg["rclone"], "lsf", "-R", "--files-only", cfg["source"],
+               "--filter-from", cfg["filters"], "--links", "--one-file-system"]
+    return subprocess.run(cmd).returncode
+
+
+# ----------------------------------------------------------------------------- pause / resume
+
+def mount_busy(mp):
+    if not os.path.ismount(mp) or not shutil.which("fuser"):
+        return False
+    return subprocess.run(["fuser", "-m", mp], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def cmd_pause(cfg, args):
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    stop_mount = not args.backup_only
+    mp = cfg["mountpoint"]
+    if stop_mount and os.path.ismount(mp) and mount_busy(mp) and not args.force:
+        print(f"{mp} is in use by a process (see `fuser -vm {mp}`); pausing backup only.\n"
+              "Use `pcs pause --force` to unmount anyway.")
+        stop_mount = False
+    prev = read_json(PAUSED, {})
+    write_json(PAUSED, {
+        "since": prev.get("since") or dt.datetime.now().isoformat(timespec="seconds"),
+        "mount_stopped": stop_mount or prev.get("mount_stopped", False),
+    })
+    was_running = current_run() is not None
+    systemctl("stop", BACKUP_UNIT, quiet=True)
+    if stop_mount:
+        systemctl("stop", MOUNT_UNIT, quiet=True)
+    for _ in range(100):
+        if not current_run():
+            break
+        time.sleep(0.1)
+    msg = "Paused backup" + (" and mount" if stop_mount else "")
+    if was_running:
+        msg += " (interrupted the running sync; it will catch up after resume)"
+    print(msg + ".  `pcs resume` to continue — a reboot resumes automatically.")
+    return 0
+
+
+def cmd_resume(cfg, args):
+    paused = read_json(PAUSED)
+    PAUSED.unlink(missing_ok=True)
+    if not paused:
+        print("Not paused.")
+    if paused and paused.get("mount_stopped") and unit_exists(MOUNT_UNIT):
+        systemctl("start", MOUNT_UNIT)
+    if unit_exists(TIMER_UNIT):
+        systemctl("start", TIMER_UNIT, quiet=True)
+    print("Resumed — starting a sync to catch up on changes.")
+    args.checksum, args.no_watch = False, not sys.stdout.isatty() or args.no_watch
+    return cmd_sync(cfg, args)
+
+
+# ----------------------------------------------------------------------------- mount / log
+
+def cmd_mount_run(cfg, args):
+    mp = Path(cfg["mountpoint"])
+    try:
+        mp.stat()
+        stale = os.path.ismount(mp)  # leftover mount from an earlier instance
+    except FileNotFoundError:
+        stale = False
+    except OSError:  # "Transport endpoint is not connected" after an rclone crash
+        stale = True
+    if stale:
+        print(f"Clearing stale mount at {mp}", flush=True)
+        subprocess.run(["fusermount3", "-uz", str(mp)])
+    mp.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        cfg["rclone"], "mount", remote_path(cfg, cfg["mount_remote_path"]), str(mp),
+        "--vfs-cache-mode", "full",
+        "--vfs-cache-max-size", cfg["mount_cache_max_size"],
+        "--vfs-cache-max-age", "24h",
+        "--dir-cache-time", "1h",
+        "--poll-interval", "1m",
+        "--volname", "pCloud",
+        *cfg["extra_mount_flags"],
+    ]
+    print("$ " + shlex.join(cmd), flush=True)
+    os.execvp(cmd[0], cmd)  # same PID, so systemd's Type=notify sees rclone's READY=1
+
+
+def cmd_log(cfg, args):
+    os.execvp("journalctl", ["journalctl", "--user", "-u", BACKUP_UNIT, "-u", MOUNT_UNIT,
+                             "-n", str(args.lines), "--no-pager" if args.no_pager else "-e"])
+
+
+# ----------------------------------------------------------------------------- main
+
+def main():
+    p = argparse.ArgumentParser(prog="pcs", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("status")
+    s = sub.add_parser("watch")
+    s.add_argument("-n", "--interval", type=float, default=1.0)
+    s.add_argument("--exit-when-idle", action="store_true")
+    s = sub.add_parser("sync")
+    s.add_argument("--checksum", action="store_true",
+                   help="compare by hash instead of size+modtime (use for the first run)")
+    s.add_argument("--no-watch", action="store_true")
+    s = sub.add_parser("pending")
+    s.add_argument("--checksum", action="store_true")
+    s = sub.add_parser("pause")
+    s.add_argument("--backup-only", action="store_true", help="keep the network drive mounted")
+    s.add_argument("--force", action="store_true", help="unmount even if the drive is in use")
+    s = sub.add_parser("resume")
+    s.add_argument("--no-watch", action="store_true")
+    s = sub.add_parser("files")
+    s.add_argument("--size", action="store_true", help="only print count and total size")
+    s = sub.add_parser("prune")
+    s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("log")
+    s.add_argument("-n", "--lines", type=int, default=200)
+    s.add_argument("--no-pager", action="store_true")
+    s = sub.add_parser("run")
+    s.add_argument("--checksum", action="store_true")
+    sub.add_parser("mount-run")
+
+    args = p.parse_args()
+    cfg = load_config()
+    handler = {
+        None: cmd_status, "status": cmd_status, "watch": cmd_watch, "sync": cmd_sync,
+        "pending": cmd_pending, "pause": cmd_pause, "resume": cmd_resume, "files": cmd_files,
+        "prune": cmd_prune, "log": cmd_log, "run": cmd_run, "mount-run": cmd_mount_run,
+    }[args.cmd]
+    return handler(cfg, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

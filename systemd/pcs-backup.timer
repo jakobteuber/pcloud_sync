@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly pCloud backup + one run shortly after login/boot
+
+[Timer]
+OnStartupSec=2min
+OnCalendar=hourly
+RandomizedDelaySec=5min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
