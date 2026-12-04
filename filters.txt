@@ -3,59 +3,28 @@
 # A leading "/" anchors at the backup source (~); without it a pattern matches
 # at any depth.  Check the result with:  pcs files   /   pcs files --size
 # Syntax reference: https://rclone.org/filtering/
+#
+# Almost everything is backed up on purpose. Besides this file, pcs skips
+# folders that mark themselves as disposable (exclude_if_present in
+# config.toml): caches tagged with CACHEDIR.TAG, like Cargo's target/, and
+# Python virtualenvs (pyvenv.cfg).
 
 # ---- Blacklist ---------------------------------------------------------------
+# More exclusions live in config.toml (exclude_if_present), because rclone
+# filter files can only match names, not "folder containing file X":
+#   CACHEDIR.TAG  -> cache/build folders that tag themselves (Cargo's target/, …)
+#   pyvenv.cfg    -> Python virtualenvs, whatever the folder is called
+#   no-rsync      -> any folder you want skipped: touch <folder>/no-rsync
 # Never back up the cloud itself
 - /pCloud/**
 - /pCloudDrive/**
-
-# Python
-- __pycache__/**
-- *.py[co]
-- .venv/**
-- venv/**
-- .tox/**
-- .nox/**
-- .pytest_cache/**
-- .mypy_cache/**
-- .ruff_cache/**
-- .ipynb_checkpoints/**
-# JavaScript / web
-- node_modules/**
-- .next/**
-- .nuxt/**
-- .svelte-kit/**
-- .parcel-cache/**
-- .turbo/**
-# Compiled languages / generic build output
-- target/**
-- build/**
-- dist/**
-- cmake-build-*/**
-- .gradle/**
-- .zig-cache/**
-- zig-out/**
-- dist-newstyle/**
-- .stack-work/**
-- _build/**
-- .lake/**
-- .cache/**
-# LaTeX intermediates
-- *.aux
-- *.fdb_latexmk
-- *.fls
-- *.synctex.gz
-# Editor / office temp files
-- *.swp
-- *~
-- .~lock.*#
+# Local opam switches: a whole OCaml toolchain, rebuilt by opam
+- _opam/**
 
 # ---- Whitelist ---------------------------------------------------------------
 # Hidden entries directly in ~ (.config, .local, .cache, …) are not backed up.
 # (Hidden entries deeper down, like a project's .git, are.)
 - /.*
 - /.*/**
-# Loose files directly in ~ are not backed up either — only folders.
-- /*
-# Everything else: all non-hidden folders of ~
+# Everything else: all non-hidden files and folders of ~
 + **

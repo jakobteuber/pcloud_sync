@@ -12,6 +12,10 @@ backup_dir = "Rsync/{hostname}/current"
 versions_dir = "Rsync/{hostname}/old-versions"
 keep_versions_days = 90
 filters = "~/.config/pcs/filters.txt"
+# Skip every folder that contains one of these files, whatever the folder is
+# called: CACHEDIR.TAG marks a cache/build folder (Cargo's target/, …, see
+# https://bford.info/cachedir/), pyvenv.cfg marks a Python virtualenv.
+exclude_if_present = ["CACHEDIR.TAG", "pyvenv.cfg", "no-rsync"]
 transfers = 4
 # Anything else for `rclone sync`, e.g. ["--bwlimit", "08:00,2M 20:00,off"]
 extra_sync_flags = []
@@ -24,6 +28,6 @@ notify = true
 
 # --- Network drive ----------------------------------------------------------
 mountpoint = "~/pCloud"
-mount_remote_path = ""          # "" = whole pCloud drive
+mount_remote_path = ""       # "" = whole pCloud drive
 mount_cache_max_size = "10G"
 extra_mount_flags = []

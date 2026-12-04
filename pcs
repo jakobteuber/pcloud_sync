@@ -61,6 +61,7 @@ DEFAULTS = {
     "versions_dir": "Rsync/{hostname}/old-versions",
     "keep_versions_days": 90,
     "filters": "~/.config/pcs/filters.txt",
+    "exclude_if_present": ["CACHEDIR.TAG", "pyvenv.cfg", "no-rsync"],
     "transfers": 4,
     "extra_sync_flags": [],
     "online_check_host": "eapi.pcloud.com",
@@ -91,6 +92,14 @@ def remote_path(cfg, sub):
     if not sub:
         return r
     return r + sub if r.endswith((":", "/")) else f"{r}/{sub}"
+
+
+def filter_args(cfg):
+    """rclone flags that select what is backed up (shared by sync, pending, files)."""
+    args = ["--filter-from", cfg["filters"]]
+    for marker in cfg["exclude_if_present"]:
+        args += ["--exclude-if-present", marker]
+    return args
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -193,7 +202,7 @@ def local_size(cfg, rel):
 def sync_cmd(cfg, *, dry_run=False, checksum=False, combined=None, version_stamp=None):
     cmd = [
         cfg["rclone"], "sync", cfg["source"], remote_path(cfg, cfg["backup_dir"]),
-        "--filter-from", cfg["filters"],
+        *filter_args(cfg),
         "--check-first",          # list everything first -> exact totals and file list
         "--fast-list",
         "--links",                # keep symlinks as .rclonelink files instead of following
@@ -571,11 +580,11 @@ def cmd_pending(cfg, args):
 
 def cmd_files(cfg, args):
     if args.size:
-        cmd = [cfg["rclone"], "size", cfg["source"], "--filter-from", cfg["filters"],
+        cmd = [cfg["rclone"], "size", cfg["source"], *filter_args(cfg),
                "--links", "--one-file-system"]
     else:
         cmd = [cfg["rclone"], "lsf", "-R", "--files-only", cfg["source"],
-               "--filter-from", cfg["filters"], "--links", "--one-file-system"]
+               *filter_args(cfg), "--links", "--one-file-system"]
     return subprocess.run(cmd).returncode
 
 

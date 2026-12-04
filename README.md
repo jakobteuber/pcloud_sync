@@ -2,7 +2,7 @@
 
 A thin layer over [rclone](https://rclone.org/pcloud/) and systemd user units:
 
-* **Backup**: one-way `rclone sync` of the non-hidden folders of `~` to
+* **Backup**: one-way `rclone sync` of the non-hidden files and folders of `~` to
   `pcloud:Rsync/<hostname>/current`, hourly and ~2 min after login/boot.
   Files deleted or overwritten locally are moved to
   `pcloud:Rsync/<hostname>/old-versions/<run timestamp>/` and pruned after 90 days.
