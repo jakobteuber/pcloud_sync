@@ -65,7 +65,7 @@ Switch over from the official client:
 pcs                 status (default)
 pcs watch           live status
 pcs sync            run now and watch it
-pcs pending         dry run: what would be uploaded / moved to versions
+pcs pending         dry run: what would be uploaded / moved to versions (live progress + time left)
 pcs pause           quiet system: stop backup + unmount (refuses to unmount while in use)
 pcs pause --backup-only
 pcs resume          continue + immediately catch up
@@ -88,6 +88,9 @@ Mount:  /home/you/pCloud mounted
 
 ## Notes
 
+* Logging (`pcs log`): a run writes one line per uploaded or versioned file, problems,
+  and a summary if anything changed. A run with nothing to do writes nothing. Progress
+  only goes to `/run/user/$UID/pcs/` (tmpfs), never to the journal.
 * Pausing stops a running upload. The file is uploaded again from scratch on resume.
 * Restoring: browse `~/pCloud/Rsync/<host>/current` / `old-versions`, or
   `rclone copy pcloud:Rsync/<host>/current/Documents ~/Documents`.

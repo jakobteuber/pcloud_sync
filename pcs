@@ -4,7 +4,8 @@
     pcs [status]          show what the backup / mount is doing
     pcs watch             live status, refreshed every second (Ctrl-C to leave)
     pcs sync [--checksum] start a backup run now (and watch it)
-    pcs pending           list what the next run would upload / remove
+    pcs pending [--checksum]
+                          list what the next run would upload / remove (with time left)
     pcs pause [--backup-only] [--force]
                           stop backup (and the mount) until `pcs resume` or reboot
     pcs resume            undo pause and immediately sync everything changed meanwhile
@@ -27,6 +28,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -44,8 +46,10 @@ RUN_INFO = RUNTIME / "run.json"        # JSON: {"pid":..., "started":..., "check
 RUN_LOG = RUNTIME / "log.jsonl"        # rclone's JSON log, minus the periodic stats lines
 RUN_STATS = RUNTIME / "stats.json"     # latest rclone stats block (overwritten)
 RUN_PLAN = RUNTIME / "combined.txt"    # rclone --combined report: what this run will do
+RUN_PROGRESS = RUNTIME / "progress.json"  # {"text": ...}: progress line while comparing
 CHECKSUM_NEXT = RUNTIME / "checksum-next"
 LAST_RUN = STATE / "last-run.json"
+LISTING = STATE / "listing.json"       # how long the last listing phase took, for estimates
 
 BACKUP_UNIT = "pcs-backup.service"
 TIMER_UNIT = "pcs-backup.timer"
@@ -121,6 +125,29 @@ def human_duration(sec):
     if m:
         return f"{m}m {s:02d}s"
     return f"{s}s"
+
+
+def _stdout_is_journal():
+    # JOURNAL_STREAM is inherited by terminals started from systemd services, so it
+    # only counts if it names the stream our stdout is actually connected to.
+    try:
+        dev, ino = (int(x) for x in os.environ["JOURNAL_STREAM"].split(":"))
+        st = os.fstat(sys.stdout.fileno())
+        return (st.st_dev, st.st_ino) == (dev, ino)
+    except (KeyError, ValueError, OSError):
+        return False
+
+
+TO_JOURNAL = _stdout_is_journal()
+
+
+def log(msg, priority=5):
+    """Print a line; under systemd tag it with a syslog priority (5 = notice).
+
+    The backup unit sets LogLevelMax=notice, which hides systemd's own per-run
+    chatter; lines tagged notice or more severe always reach the journal.
+    """
+    print(f"<{priority}>{msg}" if TO_JOURNAL else msg, flush=True)
 
 
 def read_json(path, default=None):
@@ -238,9 +265,93 @@ def wait_online(cfg):
             if time.monotonic() > deadline:
                 return False
             if not warned:
-                print(f"{host} not reachable, waiting up to {cfg['online_wait_seconds']}s …", flush=True)
+                log(f"{host} not reachable, waiting up to {cfg['online_wait_seconds']}s …")
                 warned = True
             time.sleep(15)
+
+
+class CheckProgress:
+    """Progress of the phase before any upload, used by `pcs pending` and by runs.
+
+    Phase 1, listing: rclone reads the local tree and the backup in the cloud. With
+    --fast-list the cloud side comes in one big batch, so the count of listed entries
+    says little; the estimate is based on how long the previous listing took.
+    Phase 2, checking: rclone decides file by file and appends each decision to the
+    --combined report as it goes. The bytes of the files decided so far, against the
+    total size of the selection (from a parallel `rclone size`), give the progress.
+    It is by bytes because with --checksum hashing dominates, and that scales with size.
+    """
+
+    def __init__(self, cfg, plan, measure_total=True):
+        self.cfg, self.plan = cfg, Path(plan)
+        self.offset = 0                 # how far the report has been read
+        self.done_files = self.done_bytes = 0
+        self.total = None               # {"count":, "bytes":} once `rclone size` is done
+        self.stats = {}                 # latest rclone stats block
+        self.started = time.monotonic()
+        self.check_start = None         # (time, bytes) when the first decision came in
+        self.listing_seconds = None
+        self.last_listing = read_json(LISTING, {}).get("seconds")
+        if measure_total:
+            threading.Thread(target=self._measure_total, daemon=True).start()
+
+    def _measure_total(self):
+        cmd = [self.cfg["rclone"], "size", "--json", self.cfg["source"], *filter_args(self.cfg),
+               "--links", "--one-file-system"]
+        r = subprocess.run(cmd, text=True, capture_output=True)
+        try:
+            self.total = json.loads(r.stdout)
+        except ValueError:
+            pass
+
+    def update(self):
+        try:
+            with open(self.plan, "rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError:
+            return
+        end = data.rfind(b"\n") + 1         # only complete lines
+        self.offset += end
+        for line in data[:end].decode(errors="replace").splitlines():
+            if len(line) < 3:
+                continue
+            if line[0] in "=*+!":
+                self.done_files += 1
+                self.done_bytes += local_size(self.cfg, line[2:])
+            if self.check_start is None:
+                now = time.monotonic()
+                self.check_start = (now, 0)
+                self.listing_seconds = now - self.started
+
+    def save_listing(self):
+        """Remember how long listing took, for the next estimate."""
+        if self.listing_seconds is not None:
+            write_json(LISTING, {"seconds": round(self.listing_seconds, 1)})
+
+    def line(self):
+        now = time.monotonic()
+        elapsed = human_duration(now - self.started)
+        if self.check_start is None:
+            text = f"Listing … {self.stats.get('listed', 0):,} entries"
+            if self.last_listing:
+                left = self.last_listing - (now - self.started)
+                last = human_duration(self.last_listing)
+                text += (f", ca. {human_duration(left)} left (took {last} last time)" if left > 0
+                         else f", taking longer than last time ({last})")
+            return f"{text}  [{elapsed}]"
+        if not self.total:
+            return f"Checked {self.done_files:,} files, {human(self.done_bytes)}  [{elapsed}]"
+        count, size = self.total.get("count", 0), self.total.get("bytes", 0)
+        frac = min(self.done_bytes / size, 1) if size else min(self.done_files / max(count, 1), 1)
+        text = (f"Checked {self.done_files:,} of {count:,} files, "
+                f"{human(self.done_bytes)} of {human(size)} ({frac:.0%})")
+        t0, b0 = self.check_start
+        spent = now - t0
+        if spent >= 5 and self.done_bytes > b0 and size:
+            rate = (self.done_bytes - b0) / spent
+            text += f", ca. {human_duration(max(size - self.done_bytes, 0) / rate)} left"
+        return f"{text}  [{elapsed}]"
 
 
 def cmd_run(cfg, args):
@@ -259,7 +370,7 @@ def cmd_run(cfg, args):
     checksum = args.checksum or CHECKSUM_NEXT.exists()
     started = dt.datetime.now()
     result = {"started": started.isoformat(timespec="seconds"), "checksum": checksum}
-    for p in (RUN_LOG, RUN_STATS, RUN_PLAN):
+    for p in (RUN_LOG, RUN_STATS, RUN_PLAN, RUN_PROGRESS):
         p.unlink(missing_ok=True)
     write_json(RUN_INFO, {"pid": os.getpid(), "started": result["started"], "checksum": checksum})
 
@@ -267,13 +378,17 @@ def cmd_run(cfg, args):
         result.update(status="offline", finished=dt.datetime.now().isoformat(timespec="seconds"))
         write_json(LAST_RUN, result)
         RUN_INFO.unlink(missing_ok=True)
-        print("Offline, skipping this run.")
+        log("Offline, skipping this run.")
         return 0
 
     stamp = started.strftime(VERSION_FMT)
     cmd = sync_cmd(cfg, checksum=checksum, combined=RUN_PLAN, version_stamp=stamp)
     cmd += ["--stats", "1s", "--stats-log-level", "NOTICE"]
-    print("$ " + shlex.join(cmd), flush=True)
+    # Runs in the background under systemd, so stdout ends up in the journal: print
+    # only what is worth keeping there (changed files, problems, a summary if
+    # anything happened). Progress goes to RUN_STATS / RUN_PROGRESS on tmpfs.
+    progress = CheckProgress(cfg, RUN_PLAN)
+    checking = True
 
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True, bufsize=1)
@@ -292,27 +407,36 @@ def cmd_run(cfg, args):
     signal.signal(signal.SIGINT, on_term)
 
     errors, last_stats = [], {}
-    with open(RUN_LOG, "w") as log:
+    with open(RUN_LOG, "w") as run_log:
         for line in proc.stderr:
             try:
                 entry = json.loads(line)
             except ValueError:
-                print(line.rstrip(), flush=True)
+                log(line.rstrip(), 4)
                 continue
             if "stats" in entry:
                 last_stats = entry["stats"]
                 write_json(RUN_STATS, last_stats)
+                if checking:
+                    progress.stats = last_stats
+                    progress.update()
+                    write_json(RUN_PROGRESS, {"text": progress.line()})
                 continue
-            log.write(line)
-            log.flush()
+            run_log.write(line)
+            run_log.flush()
             level, msg, obj = entry.get("level"), entry.get("msg", ""), entry.get("object")
+            if msg.startswith("Checks finished"):
+                checking = False
+                progress.update()
+                progress.save_listing()
+                RUN_PROGRESS.unlink(missing_ok=True)
             if msg.startswith("Attempt") and "succeeded" in msg:
-                print(msg, flush=True)  # rclone logs a successful retry at error level
+                log(msg)  # rclone logs a successful retry at error level
             elif level in ("error", "critical", "warning"):
                 errors.append(f"{obj}: {msg}" if obj else msg)
-                print(f"{level.upper()}: {errors[-1]}", flush=True)
+                log(f"{level.upper()}: {errors[-1]}", 4 if level == "warning" else 3)
             elif msg.startswith(("Copied", "Moved into backup dir", "Deleted")):
-                print(f"{msg}: {obj}", flush=True)
+                log(f"{msg}: {obj}")
     code = proc.wait()
 
     status = "interrupted" if interrupted else ("ok" if code == 0 else "error")
@@ -326,13 +450,16 @@ def cmd_run(cfg, args):
     )
     write_json(LAST_RUN, result)
     RUN_INFO.unlink(missing_ok=True)
+    RUN_PROGRESS.unlink(missing_ok=True)
     if status == "ok" and checksum:
         CHECKSUM_NEXT.unlink(missing_ok=True)
 
-    print(f"Backup {status}: {result['transfers']} files, {human(result['bytes'])} uploaded, "
-          f"{result['deletes']} removed (into versions)", flush=True)
+    if status != "ok" or result["transfers"] or result["deletes"]:
+        log(f"Backup {status}: {result['transfers']} files, {human(result['bytes'])} uploaded, "
+            f"{result['deletes']} removed (into versions)", 5 if status == "ok" else 4)
 
     if status == "error":
+        log("rclone command: " + shlex.join(cmd), 3)
         notify(cfg, "pCloud backup failed", errors[0] if errors else f"rclone exit code {code}",
                urgency="critical")
         return 1
@@ -368,7 +495,7 @@ def prune(cfg, dry_run, quiet=False):
         print(f"Nothing older than {cfg['keep_versions_days']} days.")
     for name in old:
         target = f"{base}/{name}"
-        print(("would delete " if dry_run else "deleting ") + target, flush=True)
+        log(("would delete " if dry_run else "deleting ") + target)
         if not dry_run:
             subprocess.run([cfg["rclone"], "purge", target])
     return 0
@@ -447,9 +574,13 @@ def status_lines(cfg, max_paths=12):
         if not RUN_LOG.exists():
             out.append(f"Backup: starting (waiting for network?) since {started}{extra}")
         elif not checks_done:
-            out.append(f"Backup: checking for changes since {started}{extra} "
-                       f"(listed {stats.get('listed', 0)} objects, "
-                       f"{len(upload)} to upload so far)")
+            prog = read_json(RUN_PROGRESS)
+            out.append(f"Backup: checking for changes since {started}{extra}")
+            if prog:
+                out.append(f"        {prog['text']}, {len(upload)} to upload so far")
+            else:
+                out.append(f"        listed {stats.get('listed', 0):,} objects, "
+                           f"{len(upload)} to upload so far")
         else:
             total_b, done_b = stats.get("totalBytes", 0), stats.get("bytes", 0)
             if not total_b:  # no stats block yet -> estimate from the plan
@@ -554,18 +685,57 @@ def cmd_sync(cfg, args):
 
 
 def cmd_pending(cfg, args):
+    live = sys.stderr.isatty()
     with tempfile.TemporaryDirectory() as tmp:
         plan = Path(tmp) / "combined.txt"
         cmd = sync_cmd(cfg, dry_run=True, combined=plan, checksum=args.checksum)
+        cmd += ["--stats", "1s", "--stats-log-level", "NOTICE"]
         print("Comparing local files with the backup …", file=sys.stderr, flush=True)
-        r = subprocess.run(cmd, text=True, capture_output=True)
-        for line in r.stderr.splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get("level") in ("error", "critical"):
-                print(f"ERROR: {e.get('object') or ''} {e.get('msg')}", file=sys.stderr)
+        progress = CheckProgress(cfg, plan, measure_total=live)
+        errors = []
+
+        def read_log(stream):
+            for line in stream:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if "stats" in e:
+                    progress.stats = e["stats"]
+                elif e.get("level") in ("error", "critical"):
+                    errors.append(f"ERROR: {e.get('object') or ''} {e.get('msg')}")
+
+        proc = subprocess.Popen(cmd, text=True, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE)
+        reader = threading.Thread(target=read_log, args=(proc.stderr,), daemon=True)
+        reader.start()
+        try:
+            while True:
+                try:
+                    proc.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if live:
+                    progress.update()
+                    width = shutil.get_terminal_size().columns - 1
+                    sys.stderr.write("\r\033[K" + progress.line()[:width])
+                    sys.stderr.flush()
+        except KeyboardInterrupt:
+            proc.terminate()
+            proc.wait()
+            if live:
+                sys.stderr.write("\r\033[K")
+            return 130
+        reader.join()
+        progress.update()
+        if proc.returncode == 0:
+            progress.save_listing()
+        if live:
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+        for err in errors:
+            print(err, file=sys.stderr)
         upload, remove = parse_plan(plan)
     sizes = {u: local_size(cfg, u) for u in upload}
     print(f"{len(upload)} files to upload, {human(sum(sizes.values()))}")
@@ -575,7 +745,7 @@ def cmd_pending(cfg, args):
         print(f"{len(remove)} files deleted locally → will move to versions")
         for r_ in remove:
             print(f"  ✗ {r_}")
-    return r.returncode
+    return proc.returncode
 
 
 def cmd_files(cfg, args):

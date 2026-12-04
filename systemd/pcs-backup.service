@@ -13,3 +13,6 @@ Nice=10
 CPUSchedulingPolicy=batch
 IOSchedulingClass=idle
 TimeoutStopSec=30
+# Hide systemd's own Starting/Finished/CPU-time lines for each hourly run;
+# pcs itself only prints changed files, problems and a summary when something happened.
+LogLevelMax=notice
