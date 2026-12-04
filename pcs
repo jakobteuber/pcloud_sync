@@ -17,6 +17,7 @@ Internal (used by the systemd units): pcs run, pcs mount-run
 """
 
 import argparse
+import atexit
 import datetime as dt
 import fcntl
 import json
@@ -98,12 +99,94 @@ def remote_path(cfg, sub):
     return r + sub if r.endswith((":", "/")) else f"{r}/{sub}"
 
 
+_marker_filter = None
+
+
 def filter_args(cfg):
-    """rclone flags that select what is backed up (shared by sync, pending, files)."""
-    args = ["--filter-from", cfg["filters"]]
-    for marker in cfg["exclude_if_present"]:
-        args += ["--exclude-if-present", marker]
-    return args
+    """rclone flags that select what is backed up (shared by sync, pending, files).
+
+    Folders holding a marker file (exclude_if_present) are found here and excluded
+    by explicit rules, ahead of the filters file. rclone's own --exclude-if-present
+    would do the same, but it makes rclone list the cloud side one folder per
+    request instead of in one --fast-list call: hours instead of a minute.
+    """
+    global _marker_filter
+    if _marker_filter is None:
+        dirs = marker_dirs(cfg)
+        f = tempfile.NamedTemporaryFile("w", prefix="pcs-markers-", suffix=".txt", delete=False)
+        atexit.register(os.unlink, f.name)
+        with f:
+            f.write("# folders containing one of: " + ", ".join(cfg["exclude_if_present"]) + "\n")
+            for d in dirs:
+                f.write(f"- /{glob_escape(d)}/**\n")
+        _marker_filter = f.name
+    return ["--filter-from", _marker_filter, "--filter-from", cfg["filters"]]
+
+
+def glob_escape(s):
+    return "".join("\\" + c if c in "\\*?[]{}" else c for c in s)
+
+
+def _simple_dir_excludes(path):
+    """Folder excludes of the filters file that can prune the marker scan.
+
+    Only `- /name/**` (top level) and `- name/**` (any depth) rules with a single
+    path component count, and only those before the first include rule, so that
+    nothing the filters would still select is skipped.
+    """
+    top, anywhere = [], []
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return top, anywhere
+    for line in lines:
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        if not line.startswith("- "):
+            break
+        pat = line[2:]
+        if not pat.endswith("/**"):
+            continue
+        pat = pat[:-3]
+        anchored = pat.startswith("/")
+        pat = pat.lstrip("/")
+        if not pat or "/" in pat or any(c in pat for c in "{}[]\\") or "**" in pat:
+            continue
+        (top if anchored else anywhere).append(pat)
+    return top, anywhere
+
+
+def marker_dirs(cfg):
+    """Folders below source (relative paths) that contain a marker file; does not
+    descend into them, into other filesystems, or into folders the filters exclude."""
+    import fnmatch
+    markers = set(cfg["exclude_if_present"])
+    if not markers:
+        return []
+    root = cfg["source"]
+    top, anywhere = _simple_dir_excludes(cfg["filters"])
+    dev = os.stat(root).st_dev
+    found, stack = [], [root]
+    while stack:
+        d = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        if d != root and any(e.name in markers for e in entries):
+            found.append(os.path.relpath(d, root))
+            continue
+        for e in entries:
+            pats = anywhere + top if d == root else anywhere
+            if any(fnmatch.fnmatchcase(e.name, p) for p in pats):
+                continue
+            try:
+                if e.is_dir(follow_symlinks=False) and e.stat(follow_symlinks=False).st_dev == dev:
+                    stack.append(e.path)
+            except OSError:
+                pass
+    return sorted(found)
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -234,6 +317,7 @@ def sync_cmd(cfg, *, dry_run=False, checksum=False, combined=None, version_stamp
         "--fast-list",
         "--links",                # keep symlinks as .rclonelink files instead of following
         "--one-file-system",      # never descend into the mount or other filesystems
+        "--delete-excluded",      # excluded files leave the backup too (into versions)
         "--transfers", str(cfg["transfers"]),
         "--use-json-log", "-v",
     ]
@@ -612,7 +696,7 @@ def status_lines(cfg, max_paths=12):
             out.append(f"  … and {len(queued) - room} more queued")
         pending_rm = [r for r in remove if r not in removed]
         if pending_rm:
-            out.append(f"  ✗ {len(pending_rm)} file(s) deleted locally → will move to versions")
+            out.append(f"  ✗ {len(pending_rm)} file(s) deleted locally or excluded → will move to versions")
     elif not paused:
         last = read_json(LAST_RUN)
         if last:
@@ -688,9 +772,9 @@ def cmd_pending(cfg, args):
     live = sys.stderr.isatty()
     with tempfile.TemporaryDirectory() as tmp:
         plan = Path(tmp) / "combined.txt"
+        print("Comparing local files with the backup …", file=sys.stderr, flush=True)
         cmd = sync_cmd(cfg, dry_run=True, combined=plan, checksum=args.checksum)
         cmd += ["--stats", "1s", "--stats-log-level", "NOTICE"]
-        print("Comparing local files with the backup …", file=sys.stderr, flush=True)
         progress = CheckProgress(cfg, plan, measure_total=live)
         errors = []
 
@@ -742,7 +826,7 @@ def cmd_pending(cfg, args):
     for u in upload:
         print(f"  ↑ {u}  ({human(sizes[u])})")
     if remove:
-        print(f"{len(remove)} files deleted locally → will move to versions")
+        print(f"{len(remove)} files deleted locally or excluded → will move to versions")
         for r_ in remove:
             print(f"  ✗ {r_}")
     return proc.returncode

@@ -4,7 +4,7 @@ A thin layer over [rclone](https://rclone.org/pcloud/) and systemd user units:
 
 * **Backup**: one-way `rclone sync` of the non-hidden files and folders of `~` to
   `pcloud:Rsync/<hostname>/current`, hourly and ~2 min after login/boot.
-  Files deleted or overwritten locally are moved to
+  Files deleted or overwritten locally, or newly excluded by the filters, are moved to
   `pcloud:Rsync/<hostname>/old-versions/<run timestamp>/` and pruned after 90 days.
 * **Network drive**: `rclone mount pcloud: ~/pCloud` with a local VFS cache.
 * **Status**: `pcs` / `pcs watch` shows files to upload, size, speed, ETA and paths.
@@ -82,7 +82,7 @@ Backup: running since 14:00 — 3 of 9 files to upload, 2.5 MiB left of 8.6 MiB 
   ↑ Pics/img5.jpg  12% of 1.4 MiB
   ↑ Pics/img6.jpg  10% of 1.4 MiB
   · Docs/proj/.git/HEAD  (2 B)
-  ✗ 1 file(s) deleted locally → will move to versions
+  ✗ 1 file(s) deleted locally or excluded → will move to versions
 Mount:  /home/you/pCloud mounted
 ```
 
