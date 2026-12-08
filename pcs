@@ -273,6 +273,8 @@ def pid_alive(pid):
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:  # alive, but someone else's (the root-run drive backup)
+        return True
     except (OSError, TypeError):
         return False
 
@@ -1296,12 +1298,15 @@ def run_rsync(d, status, label, src, dest, link_dest, filter_file):
     cmd += list(d["extra_rsync_flags"])
     cmd += [f"{src.rstrip('/')}/", f"{dest}/"]
     stats, errors = {"files": 0, "bytes": 0}, []
-    prog = re.compile(r"(\d+)\s+(\d+)%\s+(\S+)\s+(\S+)(?:.*xfr#(\d+))?")
+    prog = re.compile(r"(\d+)B?\s+(\d+)%\s+(\S+)\s+(\S+)(?:.*xfr#(\d+))?")
 
     def on_out(s):
         if m := prog.match(s):
             files = f", {int(m[5]):,} files" if m[5] else ""
-            status.set(force=False, progress=f"{human(int(m[1]))} copied{files}, {m[3]}")
+            rate = m[3]
+            if rate.endswith("B/s") and rate[:-3].isdigit():
+                rate = human(int(rate[:-3])) + "/s"
+            status.set(force=False, progress=f"{human(int(m[1]))} copied{files}, {rate}")
         elif s.startswith("Number of regular files transferred:"):
             stats["files"] = int(s.split(":")[1].replace(",", "") or 0)
         elif s.startswith("Total transferred file size:"):
