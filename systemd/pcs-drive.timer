@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly drive backup check (runs only when the drive is connected and due)
+
+[Timer]
+OnBootSec=10min
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Unit=pcs-drive@auto.service
+
+[Install]
+WantedBy=timers.target

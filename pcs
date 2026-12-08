@@ -13,7 +13,17 @@
     pcs prune [--dry-run] delete version folders older than keep_versions_days
     pcs log               show the journal of the backup and mount services
 
-Internal (used by the systemd units): pcs run, pcs mount-run
+    pcs drive [status]    backup to the external drive: last run, snapshots, progress
+    pcs drive run         back up to the drive now (and watch it)
+    pcs drive stop        stop a running drive backup (continues next time)
+    pcs drive list        list the snapshots on the drive
+    pcs drive log         journal of the drive backups
+    pcs drive prune [--dry-run]
+                          thin out old snapshots (also done after every run)
+    pcs drive mount|umount
+                          mount the drive read-only to restore files (root)
+
+Internal (used by the systemd units): pcs run, pcs mount-run, pcs drive-run
 """
 
 import argparse
@@ -161,11 +171,23 @@ def marker_dirs(cfg):
     """Folders below source (relative paths) that contain a marker file; does not
     descend into them, into other filesystems, or into folders the filters exclude."""
     import fnmatch
-    markers = set(cfg["exclude_if_present"])
+    top, anywhere = _simple_dir_excludes(cfg["filters"])
+
+    def skip(path, name, at_root):
+        pats = anywhere + top if at_root else anywhere
+        return any(fnmatch.fnmatchcase(name, p) for p in pats)
+
+    return scan_markers(cfg["source"], cfg["exclude_if_present"], skip)
+
+
+def scan_markers(root, markers, skip=None):
+    """Folders below root (relative paths) that contain one of the marker files.
+
+    Does not descend into them, into other filesystems, or into folders for which
+    skip(path, name, parent_is_root) is true."""
+    markers = set(markers)
     if not markers:
         return []
-    root = cfg["source"]
-    top, anywhere = _simple_dir_excludes(cfg["filters"])
     dev = os.stat(root).st_dev
     found, stack = [], [root]
     while stack:
@@ -178,8 +200,7 @@ def marker_dirs(cfg):
             found.append(os.path.relpath(d, root))
             continue
         for e in entries:
-            pats = anywhere + top if d == root else anywhere
-            if any(fnmatch.fnmatchcase(e.name, p) for p in pats):
+            if skip and skip(e.path, e.name, d == root):
                 continue
             try:
                 if e.is_dir(follow_symlinks=False) and e.stat(follow_symlinks=False).st_dev == dev:
@@ -549,6 +570,10 @@ def cmd_run(cfg, args):
         return 1
     if status == "ok":
         prune(cfg, dry_run=False, quiet=True)
+    try:
+        drive_reminder(cfg)
+    except Exception as e:  # a broken drive.toml must not fail the cloud backup
+        log(f"Drive reminder: {e}", 4)
     return 0
 
 
@@ -718,6 +743,12 @@ def status_lines(cfg, max_paths=12):
     else:
         state = unit_active(MOUNT_UNIT)
         out.append(f"Mount:  {mp} not mounted ({MOUNT_UNIT}: {state})")
+    try:
+        d = load_drive_config()
+        if d:
+            out += drive_status_lines(d)
+    except Exception as e:
+        out.append(f"Drive:  cannot read {DRIVE_CONFIG}: {e}")
     return out
 
 
@@ -876,6 +907,10 @@ def cmd_pause(cfg, args):
     if was_running:
         msg += " (interrupted the running sync; it will catch up after resume)"
     print(msg + ".  `pcs resume` to continue — a reboot resumes automatically.")
+    run = read_json(DRIVE_STATUS)
+    if run and pid_alive(run.get("pid")):
+        print("A backup to the external drive is running; it is not paused. "
+              "`pcs drive stop` stops it (it continues the next time).")
     return 0
 
 
@@ -927,6 +962,785 @@ def cmd_log(cfg, args):
                              "-n", str(args.lines), "--no-pager" if args.no_pager else "-e"])
 
 
+# ----------------------------------------------------------------------------- external drive
+#
+# `pcs drive-run` runs as root from pcs-drive@.service whenever the drive is plugged
+# in (and hourly while it is). Each run makes one dated snapshot on the drive:
+#
+#   <mountpoint>/<dir>/snapshots/<stamp>/        /, /home, /boot, /boot/efi
+#   <mountpoint>/<dir>/latest -> snapshots/<stamp>
+#   <mountpoint>/<dir>/pcloud/current/           rclone copy of pCloud, owned by the user
+#   <mountpoint>/<dir>/pcloud/old-versions/<stamp>/  what changed or was deleted in pCloud
+#
+# System: unchanged files are hard links into the previous snapshot (rsync
+# --link-dest), so every snapshot is complete but only changes take space. A run
+# writes into <stamp>.incomplete and renames it at the end; an interrupted one is
+# reused next time. pCloud: one copy plus the files it replaced, like the cloud backup.
+# snapshots/ is root-only (0700): hard-linked files are shared between snapshots,
+# so one write into a file there would change it in all of them.
+
+DRIVE_CONFIG = Path(os.environ.get("PCS_DRIVE_CONFIG", "/etc/pcs/drive.toml"))
+DRIVE_STATE = Path(os.environ.get("PCS_DRIVE_STATE", "/var/lib/pcs-drive"))
+DRIVE_RUNTIME = Path(os.environ.get("PCS_DRIVE_RUNTIME", "/run/pcs-drive"))
+DRIVE_LAST = DRIVE_STATE / "last-run.json"
+DRIVE_STATUS = DRIVE_RUNTIME / "status.json"
+DRIVE_REMINDED = STATE / "drive-reminded"
+DRIVE_MANUAL_UNIT = "pcs-drive@manual.service"
+ROOT_PCS = "/usr/local/sbin/pcs"
+BTRFS_SNAP = ".pcs-drive-snapshot"
+INCOMPLETE = ".incomplete"
+
+DRIVE_DEFAULTS = {
+    "uuid": "",
+    "mountpoint": "/mnt/backup",
+    "dir": "{hostname}",
+    "user": "",
+    "system_sources": ["/", "/home", "/boot", "/boot/efi"],
+    "system_excludes": [],
+    "exclude_if_present": ["CACHEDIR.TAG", "pyvenv.cfg", "no-rsync"],
+    "rsync_bwlimit": "",
+    "extra_rsync_flags": [],
+    "rclone": "rclone",
+    "pcloud_remote": "pcloud:",
+    "pcloud_excludes": [],
+    "pcloud_bwlimit": "",
+    "extra_rclone_flags": [],
+    "online_check_host": "eapi.pcloud.com",
+    "min_hours_between_runs": 20,
+    "keep_all_days": 14,
+    "keep_weekly": 8,
+    "keep_monthly": 12,
+    "min_free_percent": 10,
+    "keep_pcloud_versions_days": 90,
+    "remind_after_days": 7,
+    "notify": True,
+}
+
+
+def load_drive_config():
+    if not DRIVE_CONFIG.exists():
+        return None
+    d = dict(DRIVE_DEFAULTS)
+    with open(DRIVE_CONFIG, "rb") as f:
+        d.update(tomllib.load(f))
+    host = socket.gethostname().split(".")[0]
+    d["dir"] = d["dir"].format(hostname=host)
+    d["pcloud_excludes"] = [p.format(hostname=host) for p in d["pcloud_excludes"]]
+    d["base"] = Path(d["mountpoint"]) / d["dir"]
+    return d
+
+
+def need_drive_config():
+    d = load_drive_config()
+    if d is None:
+        print(f"No drive backup set up ({DRIVE_CONFIG} missing) — see `sudo ./install.sh --drive`.",
+              file=sys.stderr)
+        sys.exit(1)
+    return d
+
+
+def drive_connected(d):
+    return not d["uuid"] or Path("/dev/disk/by-uuid", d["uuid"]).exists()
+
+
+def mount_info(mp):
+    """(uuid, options) of what is mounted at mp, or None."""
+    r = subprocess.run(["findmnt", "-n", "-r", "-o", "UUID,OPTIONS", "--mountpoint", str(mp)],
+                       text=True, capture_output=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    uuid, _, opts = r.stdout.splitlines()[0].partition(" ")
+    return uuid, opts.split(",")
+
+
+class DriveMount:
+    """Mounts the drive read-write for a run and restores the previous state after.
+
+    With uuid = "" the mountpoint is used as a plain folder (for testing)."""
+
+    def __init__(self, d):
+        self.d, self.mp = d, d["mountpoint"]
+        self.mounted_by_us = self.remounted_rw = False
+
+    def __enter__(self):
+        if not self.d["uuid"]:
+            Path(self.mp).mkdir(parents=True, exist_ok=True)
+            return self
+        info = mount_info(self.mp)
+        if info is None:
+            Path(self.mp).mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(["mount", "-o", "noatime", f"UUID={self.d['uuid']}", self.mp],
+                               text=True, capture_output=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"could not mount the drive: {r.stderr.strip()}")
+            self.mounted_by_us = True
+            info = mount_info(self.mp)
+        # Never write into the mountpoint folder on the system disk by accident.
+        if info is None or info[0] != self.d["uuid"]:
+            raise RuntimeError(f"{self.mp} is not the backup drive (UUID {self.d['uuid']})")
+        if "ro" in info[1]:
+            subprocess.run(["mount", "-o", "remount,rw", self.mp], check=True)
+            self.remounted_rw = True
+        return self
+
+    def unmount(self):
+        """Undo what __enter__ did. True if the drive is no longer mounted."""
+        if self.mounted_by_us:
+            subprocess.run(["sync", "-f", self.mp])
+            r = subprocess.run(["umount", self.mp], text=True, capture_output=True)
+            if r.returncode != 0:
+                log(f"Could not unmount {self.mp}: {r.stderr.strip()}", 4)
+                return False
+            self.mounted_by_us = False
+            return True
+        if self.remounted_rw:
+            subprocess.run(["mount", "-o", "remount,ro", self.mp])
+            self.remounted_rw = False
+        return not self.d["uuid"] or mount_info(self.mp) is None
+
+    def __exit__(self, *exc):
+        self.unmount()
+
+
+def list_snapshots(base):
+    """Completed snapshots, oldest first: [(name, datetime)]."""
+    out = []
+    try:
+        names = os.listdir(Path(base) / "snapshots")
+    except OSError:
+        return out
+    for n in names:
+        try:
+            out.append((n, dt.datetime.strptime(n, VERSION_FMT)))
+        except ValueError:
+            pass
+    return sorted(out, key=lambda x: x[1])
+
+
+def disk_space(path):
+    st = os.statvfs(path)
+    free, total = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+    return free, total, (100 * free / total if total else 0)
+
+
+def prune_plan(d, snaps, now):
+    """Split snapshots into (keep, thin, old).
+
+    keep: the newest, all of the last keep_all_days days, the newest of each of
+          the last keep_weekly weeks and of the last keep_monthly months.
+    thin: the others within those keep_monthly months -> deleted.
+    old:  the others, older than that -> only deleted when space runs short.
+    """
+    def months_ago(t):
+        return (now.year - t.year) * 12 + now.month - t.month
+
+    keep = {snaps[-1][0]} if snaps else set()
+    weeks, months = {}, {}
+    for name, t in snaps:  # oldest first, so the newest of a week/month wins
+        if now - t < dt.timedelta(days=d["keep_all_days"]):
+            keep.add(name)
+        if now - t < dt.timedelta(weeks=d["keep_weekly"]):
+            weeks[t.isocalendar()[:2]] = name
+        if months_ago(t) < d["keep_monthly"]:
+            months[(t.year, t.month)] = name
+    keep |= set(weeks.values()) | set(months.values())
+    thin = [n for n, t in snaps if n not in keep and months_ago(t) < d["keep_monthly"]]
+    old = [n for n, t in snaps if n not in keep and n not in thin]
+    return keep, thin, old
+
+
+def delete_snapshot(path):
+    log(f"Deleting snapshot {path.name}")
+    shutil.rmtree(path)
+
+
+def drive_prune(d, dry_run=False):
+    base = d["base"]
+    snaps = list_snapshots(base)
+    if not snaps:
+        print("No snapshots yet.")
+        return
+    keep, thin, old = prune_plan(d, snaps, dt.datetime.now())
+    for n in thin:
+        if dry_run:
+            print(f"would delete {n}")
+        else:
+            delete_snapshot(base / "snapshots" / n)
+    # When space runs short: the old ones first, then kept ones, never the newest.
+    pressure = old + [n for n, _ in snaps if n in keep and n != snaps[-1][0]]
+    *_, pct = disk_space(base)
+    if dry_run:
+        state = "short" if pct < d["min_free_percent"] else "enough"
+        print(f"{pct:.0f}% free ({state}; minimum {d['min_free_percent']}%). "
+              f"{len(old)} snapshot(s) older than {d['keep_monthly']} months are kept "
+              "until space runs short.")
+        return
+    for n in pressure:
+        *_, pct = disk_space(base)
+        if pct >= d["min_free_percent"]:
+            break
+        if n in keep:
+            log(f"Drive almost full ({pct:.0f}% free): deleting snapshot {n} although "
+                "the retention rules would keep it", 4)
+        delete_snapshot(base / "snapshots" / n)
+    *_, pct = disk_space(base)
+    if pct < d["min_free_percent"]:
+        log(f"Drive almost full: {pct:.0f}% free after pruning", 4)
+
+
+def drive_user(d):
+    """(name, uid, home) of the user rclone runs as and who gets notifications."""
+    import pwd
+    name = d["user"] or os.environ.get("SUDO_USER") or ""
+    try:
+        pw = pwd.getpwnam(name) if name else pwd.getpwuid(os.getuid())
+    except KeyError:
+        return None
+    return pw.pw_name, pw.pw_uid, pw.pw_dir
+
+
+def as_user(d, cmd, extra_env=()):
+    """Run cmd as the configured user when we are root."""
+    u = drive_user(d)
+    if os.geteuid() != 0 or u is None or u[1] == 0:
+        return cmd
+    return ["runuser", "-u", u[0], "--", "env", f"HOME={u[2]}", *extra_env, *cmd]
+
+
+def user_paused(d):
+    """Whether the user's `pcs pause` is active (it lives in their runtime dir)."""
+    u = drive_user(d)
+    return bool(u) and os.path.exists(f"/run/user/{u[1]}/pcs/paused")
+
+
+def notify_user(d, summary, body="", urgency="normal"):
+    if not d["notify"] or not shutil.which("notify-send"):
+        return
+    u = drive_user(d)
+    if u is None:
+        return
+    bus = f"/run/user/{u[1]}/bus"
+    if not os.path.exists(bus):
+        return
+    cmd = as_user(d, ["notify-send", "-a", "pcs", "-u", urgency, summary, body],
+                  [f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}"])
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class DriveStatus:
+    """Progress of the running drive backup, for `pcs drive` (world-readable, tmpfs)."""
+
+    def __init__(self, **data):
+        self.data, self.written = data, 0.0
+
+    def set(self, force=True, **kw):
+        self.data.update(kw)
+        now = time.monotonic()
+        if force or now - self.written >= 1:
+            write_json(DRIVE_STATUS, self.data)
+            self.written = now
+
+
+_children = set()
+_interrupted = False
+
+
+def _on_term(signum, frame):
+    global _interrupted
+    _interrupted = True
+    for p in list(_children):
+        if p.poll() is None:
+            p.terminate()
+
+
+def run_streaming(cmd, on_out, on_err):
+    """Run cmd, feeding each stdout line (split on \\r and \\n) and stderr line to callbacks."""
+    import re
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    _children.add(proc)
+
+    def read_err():
+        for line in proc.stderr:
+            s = line.decode(errors="replace").rstrip()
+            if s:
+                on_err(s)
+
+    t = threading.Thread(target=read_err, daemon=True)
+    t.start()
+    buf = b""
+    while chunk := proc.stdout.read1(65536):
+        buf += chunk
+        *parts, buf = re.split(rb"[\r\n]", buf)
+        for p in parts:
+            s = p.decode(errors="replace").strip()
+            if s:
+                on_out(s)
+    code = proc.wait()
+    t.join()
+    _children.discard(proc)
+    return code
+
+
+def run_rsync(d, status, label, src, dest, link_dest, filter_file):
+    """rsync src/ into dest/. Returns (exit code, {"files":, "bytes":}, errors)."""
+    import re
+    cmd = ["rsync", "-aHAX", "--numeric-ids", "--one-file-system", "--delete",
+           "--delete-excluded", "--info=progress2", "--stats", "--no-human-readable"]
+    if filter_file:
+        cmd.append(f"--filter=merge {filter_file}")
+    if link_dest and Path(link_dest).is_dir():
+        cmd.append(f"--link-dest={link_dest}")
+    if d["rsync_bwlimit"]:
+        cmd.append(f"--bwlimit={d['rsync_bwlimit']}")
+    cmd += list(d["extra_rsync_flags"])
+    cmd += [f"{src.rstrip('/')}/", f"{dest}/"]
+    stats, errors = {"files": 0, "bytes": 0}, []
+    prog = re.compile(r"(\d+)\s+(\d+)%\s+(\S+)\s+(\S+)(?:.*xfr#(\d+))?")
+
+    def on_out(s):
+        if m := prog.match(s):
+            files = f", {int(m[5]):,} files" if m[5] else ""
+            status.set(force=False, progress=f"{human(int(m[1]))} copied{files}, {m[3]}")
+        elif s.startswith("Number of regular files transferred:"):
+            stats["files"] = int(s.split(":")[1].replace(",", "") or 0)
+        elif s.startswith("Total transferred file size:"):
+            stats["bytes"] = int(s.split(":")[1].split()[0].replace(",", "") or 0)
+
+    def on_err(s):
+        errors.append(s)
+        log(f"{label}: {s}", 4)
+
+    status.set(phase=label, progress="")
+    code = run_streaming(cmd, on_out, on_err)
+    if code not in (0, 23, 24) and not _interrupted:
+        log("rsync command: " + shlex.join(cmd), 3)
+    return code, stats, errors
+
+
+def run_pcloud_mirror(d, status, mirror, versions):
+    """rclone sync pCloud -> mirror as the user, replaced/deleted files into versions.
+    Returns (ok, {"files":, "bytes":}, errors)."""
+    remote = d["pcloud_remote"]
+    if ":" in remote and not remote.startswith("/") and d["online_check_host"]:
+        if not wait_online({"online_check_host": d["online_check_host"], "online_wait_seconds": 120}):
+            return False, {}, [f"{d['online_check_host']} not reachable, pCloud not updated"]
+    cmd = [d["rclone"], "sync", remote, str(mirror), "--backup-dir", str(versions),
+           "--fast-list", "--delete-excluded",
+           "--use-json-log", "--stats", "2s", "--stats-log-level", "NOTICE"]
+    for p in d["pcloud_excludes"]:
+        cmd += ["--exclude", p]
+    if d["pcloud_bwlimit"]:
+        cmd += ["--bwlimit", d["pcloud_bwlimit"]]
+    cmd += list(d["extra_rclone_flags"])
+    cmd = as_user(d, cmd)
+    errors, last = [], {}
+
+    def on_line(s):
+        nonlocal last
+        try:
+            e = json.loads(s)
+        except ValueError:
+            errors.append(s)
+            log(f"pCloud: {s}", 4)
+            return
+        if "stats" in e:
+            last = e["stats"]
+            total, done = last.get("totalBytes", 0), last.get("bytes", 0)
+            text = f"{human(done)} of {human(total)} downloaded" if total else "checking"
+            text += f", {last.get('checks', 0):,} files checked"
+            if last.get("speed"):
+                text += f", {human(last['speed'])}/s"
+            if last.get("eta") is not None:
+                text += f", ca. {human_duration(last['eta'])} left"
+            status.set(force=False, progress=text)
+        elif e.get("level") in ("error", "critical", "warning"):
+            msg = f"{e.get('object')}: {e.get('msg')}" if e.get("object") else e.get("msg", "")
+            errors.append(msg)
+            log(f"pCloud: {msg}", 4)
+
+    status.set(phase="pCloud → drive", progress="listing")
+    code = run_streaming(cmd, on_line, on_line)
+    if code != 0 and not _interrupted:
+        log("rclone command: " + shlex.join(cmd), 3)
+    return code == 0, {"files": last.get("transfers", 0), "bytes": last.get("bytes", 0)}, errors
+
+
+def prune_pcloud_versions(d):
+    base = d["base"] / "pcloud" / "old-versions"
+    cutoff = dt.datetime.now() - dt.timedelta(days=d["keep_pcloud_versions_days"])
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for n in sorted(names):
+        try:
+            if dt.datetime.strptime(n, VERSION_FMT) < cutoff:
+                log(f"Deleting pCloud versions {n}")
+                shutil.rmtree(base / n)
+        except ValueError:
+            pass
+
+
+def btrfs_snapshot(src):
+    """Read-only btrfs snapshot of src (a subvolume root), or None to copy it live."""
+    if os.geteuid() != 0 or not shutil.which("btrfs"):
+        return None
+    r = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "--target", src],
+                       text=True, capture_output=True)
+    if r.stdout.strip() != "btrfs" or os.stat(src).st_ino != 256:  # 256 = subvolume root
+        return None
+    snap = os.path.join(src, BTRFS_SNAP)
+    if os.path.exists(snap):
+        subprocess.run(["btrfs", "subvolume", "delete", snap], stdout=subprocess.DEVNULL)
+    r = subprocess.run(["btrfs", "subvolume", "snapshot", "-r", src, snap],
+                       text=True, capture_output=True)
+    if r.returncode != 0:
+        log(f"btrfs snapshot of {src} failed, copying it live: {r.stderr.strip()}", 4)
+        return None
+    return snap
+
+
+def system_filter(d, src, read_from, sources):
+    """rsync filter rules for one system source, as a temp file path."""
+    import fnmatch
+    prefix = src.rstrip("/")
+    rules = [f"- /{BTRFS_SNAP}"]
+    rel_excludes = []
+    for p in d["system_excludes"]:
+        if not prefix or p.startswith(prefix + "/"):
+            rel_excludes.append(p[len(prefix):])
+    rules += [f"- {p}" for p in rel_excludes]
+    # Other sources inside this one are copied by their own rsync: keep them.
+    for other in sources:
+        o = other.rstrip("/")
+        if o != prefix and o.startswith(prefix + "/"):
+            rules.append(f"P {o[len(prefix):]}/***")
+    skip_dirs = [p[:-2] for p in rel_excludes if p.endswith("/*")]
+
+    def skip(path, name, at_root):
+        rel = "/" + os.path.relpath(path, read_from)
+        return name == BTRFS_SNAP or any(fnmatch.fnmatchcase(rel, s) for s in skip_dirs)
+
+    for rel in scan_markers(read_from, d["exclude_if_present"], skip):
+        if any(c in rel for c in "*?["):
+            rel = "".join("\\" + c if c in "\\*?[" else c for c in rel)
+        rules.append(f"- /{rel}/")
+    f = tempfile.NamedTemporaryFile("w", prefix="pcs-drive-", suffix=".rules", delete=False)
+    with f:
+        f.write("\n".join(rules) + "\n")
+    return f.name
+
+
+def cmd_drive_run(cfg, args):
+    d = need_drive_config()
+    if os.geteuid() != 0 and d["uuid"]:
+        print("drive-run needs root; use `pcs drive run`.", file=sys.stderr)
+        return 1
+    DRIVE_RUNTIME.mkdir(parents=True, exist_ok=True)
+    DRIVE_STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(DRIVE_RUNTIME / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("A drive backup is already running.")
+        return 0
+
+    last = read_json(DRIVE_LAST, {})
+
+    def due(key):
+        if args.trigger != "auto" or not last.get(key):
+            return True
+        age = dt.datetime.now() - dt.datetime.fromisoformat(last[key])
+        return age >= dt.timedelta(hours=d["min_hours_between_runs"])
+
+    # The two parts are due separately: a pCloud part that failed (offline) or was
+    # cut short is retried on the next hourly check without another system snapshot.
+    do_system = due("last_success")
+    do_pcloud = bool(d["pcloud_remote"]) and due("pcloud_last_success")
+    if not do_system and not do_pcloud:
+        print("Drive backup done recently, nothing to do.")
+        return 0
+    if args.trigger == "auto" and user_paused(d):
+        print("pcs is paused (`pcs resume`), not starting a drive backup.")
+        return 0
+    if not drive_connected(d):
+        print("Backup drive not connected.")
+        return 0
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+    started = dt.datetime.now()
+    stamp = started.strftime(VERSION_FMT)
+    status = DriveStatus(pid=os.getpid(), started=started.isoformat(timespec="seconds"),
+                         trigger=args.trigger, phase="mounting", progress="")
+    status.set()
+    result = {"started": status.data["started"], "trigger": args.trigger,
+              "last_success": last.get("last_success"),
+              "pcloud_last_success": last.get("pcloud_last_success")}
+    warnings, temp_files, btrfs_snaps = [], [], []
+    state = "error"
+    mount = DriveMount(d)
+    try:
+        mount.__enter__()
+        base = d["base"]
+        snaps_dir = base / "snapshots"
+        base.mkdir(parents=True, exist_ok=True)
+        snaps_dir.mkdir(exist_ok=True)
+        os.chmod(snaps_dir, 0o700)
+        while (snaps_dir / stamp).exists() or (base / "pcloud/old-versions" / stamp).exists():
+            time.sleep(1)  # two runs within one second: names must stay unique
+            stamp = dt.datetime.now().strftime(VERSION_FMT)
+        log(f"Drive backup started ({args.trigger}) → {base}")
+
+        if disk_space(base)[2] < d["min_free_percent"]:
+            status.set(phase="pruning old snapshots")
+            drive_prune(d)
+        if do_system:
+            # Continue an interrupted run instead of starting over.
+            leftovers = sorted(snaps_dir.glob("*" + INCOMPLETE))
+            work = snaps_dir / (stamp + INCOMPLETE)
+            if leftovers:
+                leftovers[-1].rename(work)
+                for p in leftovers[:-1]:
+                    shutil.rmtree(p)
+            work.mkdir(exist_ok=True)
+            done = list_snapshots(base)
+            prev = snaps_dir / done[-1][0] if done else None
+
+        # 1. the system, from read-only btrfs snapshots where possible
+        sources = [s for s in d["system_sources"] if os.path.isdir(s)] if do_system else []
+        totals = {"files": 0, "bytes": 0}
+        for src in sources:
+            if _interrupted:
+                break
+            status.set(phase=f"system {src}", progress="snapshot + scan for marker files")
+            snap = btrfs_snapshot(src)
+            if snap:
+                btrfs_snaps.append(snap)
+            read_from = snap or src
+            rules = system_filter(d, src, read_from, sources)
+            temp_files.append(rules)
+            rel = src.strip("/")
+            dest = work / rel if rel else work
+            dest.mkdir(parents=True, exist_ok=True)
+            link = (prev / rel if rel else prev) if prev else None
+            code, stats, errs = run_rsync(d, status, f"system {src}", read_from, dest, link, rules)
+            totals["files"] += stats["files"]
+            totals["bytes"] += stats["bytes"]
+            if snap:
+                subprocess.run(["btrfs", "subvolume", "delete", snap], stdout=subprocess.DEVNULL)
+                btrfs_snaps.remove(snap)
+            if _interrupted:
+                break
+            if code == 23:
+                warnings.append(f"{src}: some files could not be copied" +
+                                (f" ({errs[0]})" if errs else ""))
+            elif code not in (0, 24):
+                raise RuntimeError(f"rsync of {src} failed (exit {code})" +
+                                   (f": {errs[-1]}" if errs else ""))
+        if do_system:
+            result["system"] = totals
+        if do_system and not _interrupted:
+            work.rename(snaps_dir / stamp)
+            tmp_link = base / "latest.tmp"
+            tmp_link.unlink(missing_ok=True)
+            tmp_link.symlink_to(f"snapshots/{stamp}")
+            tmp_link.replace(base / "latest")
+            result["snapshot"] = stamp
+            result["last_success"] = dt.datetime.now().isoformat(timespec="seconds")
+            status.set(phase="pruning old snapshots", progress="")
+            drive_prune(d)
+
+        # 2. pCloud -> pcloud/current, as the user with their rclone login. Files
+        # changed or deleted in pCloud move to pcloud/old-versions/<stamp>/.
+        if do_pcloud and not _interrupted:
+            pc = base / "pcloud"
+            pc.mkdir(exist_ok=True)
+            u = drive_user(d)
+            if os.geteuid() == 0 and u:
+                os.chown(pc, u[1], -1)
+            ok, stats, errs = run_pcloud_mirror(d, status, pc / "current",
+                                                pc / "old-versions" / stamp)
+            result["pcloud"] = stats
+            if ok:
+                result["pcloud_last_success"] = dt.datetime.now().isoformat(timespec="seconds")
+            elif not _interrupted:
+                warnings.append("pCloud not fully updated: " + (errs[0] if errs else "rclone failed"))
+            prune_pcloud_versions(d)
+
+        state = "interrupted" if _interrupted else ("warnings" if warnings else "ok")
+    except Exception as e:
+        state = "interrupted" if _interrupted else "error"
+        if not _interrupted:
+            warnings.append(str(e))
+            log(f"Drive backup failed: {e}", 3)
+    finally:
+        for snap in btrfs_snaps:
+            subprocess.run(["btrfs", "subvolume", "delete", snap], stdout=subprocess.DEVNULL)
+        for f in temp_files:
+            os.unlink(f)
+        try:
+            snaps = list_snapshots(d["base"])
+            free, total, _ = disk_space(d["base"])
+            result.update(snapshots=[n for n, _ in snaps], free_bytes=free, total_bytes=total)
+        except OSError:
+            result.update(snapshots=last.get("snapshots", []))
+        # The drive is unmounted below, and systemd stops a run whose mount goes
+        # away (PartOf=): from here on a SIGTERM is the end of the run itself.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        status.set(phase="unmounting", progress="")
+        unmounted = mount.unmount()
+        result.update(status=state, warnings=warnings[:10],
+                      finished=dt.datetime.now().isoformat(timespec="seconds"))
+        write_json(DRIVE_LAST, result)
+        DRIVE_STATUS.unlink(missing_ok=True)
+
+    took = human_duration((dt.datetime.now() - started).total_seconds())
+    parts = []
+    if "system" in result:
+        parts.append(f"{result['system']['files']} system files "
+                     f"({human(result['system']['bytes'])}) copied")
+    if "pcloud" in result:
+        parts.append(f"{result['pcloud'].get('files', 0)} pCloud files downloaded")
+    log(f"Drive backup {state} after {took}: " + (", ".join(parts) or "nothing done"),
+        5 if state == "ok" else 4)
+    for w in warnings:
+        log(f"  ! {w}", 4)
+    unplug = " The drive can be unplugged." if unmounted and d["uuid"] else ""
+    if state in ("ok", "warnings"):
+        notify_user(d, "Backup to drive finished" + (" with warnings" if warnings else ""),
+                    (warnings[0] + "\n" if warnings else "") + f"Took {took}." + unplug)
+    elif state == "error":
+        notify_user(d, "Backup to drive failed", (warnings[0] if warnings else "") + unplug,
+                    urgency="critical")
+    else:
+        notify_user(d, "Backup to drive interrupted",
+                    "It continues where it stopped the next time the drive is connected.")
+    return 1 if state == "error" else 0
+
+
+def drive_reminder(cfg):
+    """From the hourly user run: nag once a day when the drive hasn't been used for a while."""
+    d = load_drive_config()
+    if d is None or not cfg.get("notify"):
+        return
+    last = read_json(DRIVE_LAST, {})
+    when = last.get("last_success")
+    if when:
+        age = dt.datetime.now() - dt.datetime.fromisoformat(when)
+    else:
+        age = None
+    if age is not None and age < dt.timedelta(days=d["remind_after_days"]):
+        return
+    try:
+        if time.time() - DRIVE_REMINDED.stat().st_mtime < 86400:
+            return
+    except OSError:
+        pass
+    STATE.mkdir(parents=True, exist_ok=True)
+    DRIVE_REMINDED.touch()
+    text = f"Last one {age.days} days ago." if age else "There is no backup on it yet."
+    notify(cfg, "Connect the backup drive", text)
+
+
+def drive_status_lines(d):
+    out = []
+    run = read_json(DRIVE_STATUS)
+    if run and not pid_alive(run.get("pid")):
+        run = None
+    last = read_json(DRIVE_LAST, {})
+    if run:
+        out.append(f"Drive:  running since {fmt_time(run.get('started'))} — {run.get('phase')}")
+        if run.get("progress"):
+            out.append(f"        {run['progress']}")
+    elif last:
+        out.append(f"Drive:  last run {fmt_time(last.get('finished'))}: {last.get('status')}"
+                   f" — system snapshot {fmt_time(last.get('last_success'))}, "
+                   f"pCloud {fmt_time(last.get('pcloud_last_success'))}")
+        for w in last.get("warnings", [])[:3]:
+            out.append(f"  ! {w}")
+    else:
+        out.append("Drive:  no backup yet")
+    snaps = last.get("snapshots") or []
+    if snaps and not run:
+        line = f"        {len(snaps)} system snapshots ({snaps[0]} … {snaps[-1]})"
+        if last.get("total_bytes"):
+            line += (f", {human(last['free_bytes'])} free of {human(last['total_bytes'])}")
+        out.append(line)
+    if not run:
+        out.append("        drive " + ("connected" if drive_connected(d) else "not connected"))
+    return out
+
+
+def cmd_drive(cfg, args):
+    d = need_drive_config()
+    action = args.action or "status"
+    if action == "status":
+        print("\n".join(drive_status_lines(d)))
+        return 0
+    if action == "list":
+        last = read_json(DRIVE_LAST, {})
+        for n in last.get("snapshots", []):
+            print(n)
+        print(f"(as of {fmt_time(last.get('finished'))}; files: "
+              f"sudo ls {d['base']}/snapshots/ while mounted — `sudo pcs drive mount`)",
+              file=sys.stderr)
+        return 0
+    if action == "stop":
+        return subprocess.run(["systemctl", "stop", "pcs-drive@auto.service",
+                               DRIVE_MANUAL_UNIT]).returncode
+    if action == "log":
+        os.execvp("journalctl", ["journalctl", "-u", "pcs-drive@*", "-n", str(args.lines), "-e"])
+    if action == "run":
+        if not drive_connected(d):
+            print("Backup drive not connected.", file=sys.stderr)
+            return 1
+        r = subprocess.run(["systemctl", "start", "--no-block", DRIVE_MANUAL_UNIT])
+        if r.returncode != 0:
+            return r.returncode
+        try:
+            for _ in range(100):  # until the run has written its status
+                if DRIVE_STATUS.exists():
+                    break
+                time.sleep(0.1)
+            while True:
+                lines = drive_status_lines(d)
+                sys.stdout.write("\033[H\033[2J" + "\n".join(lines) + "\n\n(Ctrl-C leaves, the backup goes on)\n")
+                sys.stdout.flush()
+                run = read_json(DRIVE_STATUS)
+                if not run or not pid_alive(run.get("pid")):
+                    return 0
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print()
+            return 0
+
+    # The rest changes the drive: as root only, from the root-owned copy of pcs.
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", ROOT_PCS, "drive", *sys.argv[sys.argv.index("drive") + 1:]])
+    if action == "prune":
+        with DriveMount(d):
+            drive_prune(d, dry_run=args.dry_run)
+        return 0
+    if action == "mount":
+        if mount_info(d["mountpoint"]):
+            print(f"Already mounted at {d['mountpoint']}.")
+            return 0
+        if not drive_connected(d):
+            print("Backup drive not connected.", file=sys.stderr)
+            return 1
+        Path(d["mountpoint"]).mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["mount", "-o", "ro,noatime", f"UUID={d['uuid']}", d["mountpoint"]])
+        if r.returncode == 0:
+            print(f"Mounted read-only. Snapshots: {d['base']}/snapshots (root only, use sudo)\n"
+                  "`pcs drive umount` when done.")
+        return r.returncode
+    if action == "umount":
+        return subprocess.run(["umount", d["mountpoint"]]).returncode
+    return 1
+
+
 # ----------------------------------------------------------------------------- main
 
 def main():
@@ -955,9 +1769,16 @@ def main():
     s = sub.add_parser("log")
     s.add_argument("-n", "--lines", type=int, default=200)
     s.add_argument("--no-pager", action="store_true")
+    s = sub.add_parser("drive", help="backup to the external drive")
+    s.add_argument("action", nargs="?",
+                   choices=["status", "run", "stop", "list", "log", "prune", "mount", "umount"])
+    s.add_argument("--dry-run", action="store_true", help="prune: only show what would go")
+    s.add_argument("-n", "--lines", type=int, default=200)
     s = sub.add_parser("run")
     s.add_argument("--checksum", action="store_true")
     sub.add_parser("mount-run")
+    s = sub.add_parser("drive-run")
+    s.add_argument("--trigger", choices=["auto", "manual"], default="manual")
 
     args = p.parse_args()
     cfg = load_config()
@@ -965,6 +1786,7 @@ def main():
         None: cmd_status, "status": cmd_status, "watch": cmd_watch, "sync": cmd_sync,
         "pending": cmd_pending, "pause": cmd_pause, "resume": cmd_resume, "files": cmd_files,
         "prune": cmd_prune, "log": cmd_log, "run": cmd_run, "mount-run": cmd_mount_run,
+        "drive": cmd_drive, "drive-run": cmd_drive_run,
     }[args.cmd]
     return handler(cfg, args)
 

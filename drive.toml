@@ -1,0 +1,54 @@
+# pcs external-drive backup — installed to /etc/pcs/drive.toml by
+# `sudo ./install.sh --drive`. Root-owned on purpose: the backup runs as root.
+# "{hostname}" is replaced by this machine's short hostname.
+# After changing uuid or mountpoint, run `sudo ./install.sh --drive` again
+# (the systemd units contain both).
+
+uuid = "@UUID@"                # filesystem UUID of the drive (lsblk -f)
+mountpoint = "/mnt/backup"     # mounted only while a backup runs
+dir = "{hostname}"             # everything goes to <mountpoint>/<dir>/
+user = "@USER@"                # rclone runs as this user (their pCloud login); gets notifications
+
+# --- System part: rsync snapshots of these filesystems --------------------------
+# btrfs subvolumes (/ and /home here) are copied from a read-only snapshot taken
+# at the start, so the backup shows one consistent moment.
+system_sources = ["/", "/home", "/boot", "/boot/efi"]
+# rsync patterns, absolute. "dir/*" keeps the empty folder, so a restore has it.
+system_excludes = [
+    "/proc/*", "/sys/*", "/dev/*", "/run/*", "/tmp/*", "/var/tmp/*",
+    "/mnt/*", "/media/*", "/var/cache/*",
+    "/home/*/.cache/*",
+    "/home/*/pCloud/*",        # the pCloud network drive; pCloud is backed up below
+]
+# Skip every folder that contains one of these files (as in config.toml)
+exclude_if_present = ["CACHEDIR.TAG", "pyvenv.cfg", "no-rsync"]
+# Cap on how fast rsync reads + writes, so the system stays responsive ("" = none)
+rsync_bwlimit = "100M"
+extra_rsync_flags = []
+
+# --- pCloud part: one rclone copy on the drive (not part of the snapshots) --------
+pcloud_remote = "pcloud:"
+# rclone filter patterns; this machine's own cloud backup is in the system snapshots
+pcloud_excludes = ["/Rsync/{hostname}/**"]
+pcloud_bwlimit = ""            # e.g. "20M" to keep the internet usable on the first run
+extra_rclone_flags = []
+online_check_host = "eapi.pcloud.com"
+# Files changed or deleted in pCloud are moved to pcloud/old-versions/<run>/ and
+# deleted after this many days
+keep_pcloud_versions_days = 90
+
+# --- When ----------------------------------------------------------------------
+# Runs when the drive is plugged in and hourly while it is. The system snapshot
+# and the pCloud copy each run only if their last good run is older than this
+# (`pcs drive run` always runs both). Skipped while `pcs pause` is active.
+min_hours_between_runs = 20
+
+# --- Retention -----------------------------------------------------------------
+keep_all_days = 14             # every snapshot of the last 14 days
+keep_weekly = 8                # + the newest of each of the last 8 weeks
+keep_monthly = 12              # + the newest of each of the last 12 months
+# Older system snapshots stay until free space drops below this; then the oldest go first.
+min_free_percent = 10
+
+remind_after_days = 7          # desktop reminder when the drive wasn't used for this long
+notify = true

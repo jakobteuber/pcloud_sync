@@ -1,0 +1,27 @@
+# Template: install.sh fills in @UUID@, @DEVICE_UNIT@ and @MOUNT_UNIT@.
+# pcs-drive@auto.service runs on plug-in and from pcs-drive.timer (at most once per
+# min_hours_between_runs); pcs-drive@manual.service from `pcs drive run` (always).
+[Unit]
+Description=Backup to the external drive (%i, see `pcs drive`)
+ConditionPathExists=/dev/disk/by-uuid/@UUID@
+After=@DEVICE_UNIT@ @MOUNT_UNIT@
+# The run mounts the drive itself. When the drive is unplugged, systemd stops the
+# mount and with it this run; the next run continues where it stopped.
+PartOf=@MOUNT_UNIT@
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pcs drive-run --trigger %i
+# Stay out of the way of interactive work. MemoryHigh also caps the page cache
+# the run fills, so reading ~400 GB doesn't push other programs' files out of RAM.
+Nice=10
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+MemoryHigh=2G
+# pcs forwards SIGTERM to rsync/rclone and cleans up its btrfs snapshots
+KillMode=mixed
+TimeoutStopSec=2min
+
+[Install]
+WantedBy=@DEVICE_UNIT@
+DefaultInstance=auto
